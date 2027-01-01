@@ -546,3 +546,142 @@ async def test_losing_claim_does_not_leave_the_agent_it_created(pg_db, monkeypat
     assert await pg_db.fetchval(
         "SELECT array_agg(agent_id) FROM agents WHERE tenant_id = $1", tenant_id
     ) == ["a"]
+
+
+async def _hold_agent_row(pool, tenant_id: str, agent: str):
+    """Lock the agent row the way delete_agent does. Returns (conn, tx)."""
+    conn = await pool.acquire()
+    tx = conn.transaction()
+    await tx.start()
+    await conn.execute(
+        "SELECT 1 FROM agents WHERE tenant_id = $1 AND agent_id = $2 FOR UPDATE",
+        tenant_id,
+        agent,
+    )
+    return conn, tx
+
+
+async def _release_hold(pool, conn, tx) -> None:
+    await tx.rollback()
+    await pool.release(conn)
+
+
+async def _agent_state(pool, tenant_id: str, agent: str):
+    count = await pool.fetchval(
+        "SELECT event_count FROM agents WHERE tenant_id = $1 AND agent_id = $2",
+        tenant_id,
+        agent,
+    )
+    events = await pool.fetchval(
+        "SELECT COUNT(*) FROM events WHERE tenant_id = $1 AND agent_id = $2",
+        tenant_id,
+        agent,
+    )
+    agents = await pool.fetchval(
+        "SELECT COUNT(*) FROM agents WHERE tenant_id = $1", tenant_id
+    )
+    return count, events, agents
+
+
+async def _pool_lock_timeouts(pool) -> list[str]:
+    n = max(pool.get_size(), 1)
+    values = []
+    held = [await pool.acquire() for _ in range(n)]
+    try:
+        for conn in held:
+            values.append(await conn.fetchval("SELECT current_setting('lock_timeout')"))
+    finally:
+        for conn in held:
+            await pool.release(conn)
+    return values
+
+
+async def test_write_times_out_when_a_delete_holds_the_agent_row(pg_db, monkeypatch):
+    monkeypatch.setenv("WRITE_LOCK_TIMEOUT", "200ms")
+    tenant_id = await _tenant(pg_db)
+    await _log(tenant_id, "bot")
+    before = await _agent_state(pg_db, tenant_id, "bot")
+
+    conn, tx = await _hold_agent_row(pg_db, tenant_id, "bot")
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await asyncio.wait_for(_log(tenant_id, "bot"), 2)
+        assert exc.value.status_code == 503
+        assert exc.value.headers.get("Retry-After")
+    finally:
+        await _release_hold(pg_db, conn, tx)
+
+    assert await _agent_state(pg_db, tenant_id, "bot") == before
+    assert await pg_db.fetchval(
+        "SELECT COUNT(*) FROM agents WHERE tenant_id = $1 AND agent_id = 'bot'", tenant_id
+    ) == 1
+
+
+async def test_write_times_out_when_the_agent_insert_waits(pg_db, monkeypatch):
+    """The UPDATE matches nothing, then the INSERT waits on an uncommitted row."""
+    monkeypatch.setenv("WRITE_LOCK_TIMEOUT", "200ms")
+    tenant_id = await _tenant(pg_db)
+
+    conn = await pg_db.acquire()
+    tx = conn.transaction()
+    await tx.start()
+    await conn.execute(
+        "INSERT INTO agents (agent_id, tenant_id, event_count) VALUES ('bot', $1, 0)",
+        tenant_id,
+    )
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await asyncio.wait_for(_log(tenant_id, "bot"), 2)
+        assert exc.value.status_code == 503
+        assert exc.value.headers.get("Retry-After")
+    finally:
+        await _release_hold(pg_db, conn, tx)
+
+    assert await pg_db.fetchval(
+        "SELECT COUNT(*) FROM events WHERE tenant_id = $1", tenant_id
+    ) == 0
+    assert await pg_db.fetchval(
+        "SELECT COUNT(*) FROM agents WHERE tenant_id = $1", tenant_id
+    ) == 0
+
+
+async def test_pooled_connection_does_not_keep_the_write_lock_timeout(pg_db, monkeypatch):
+    monkeypatch.setenv("WRITE_LOCK_TIMEOUT", "200ms")
+    tenant_id = await _tenant(pg_db)
+    await _log(tenant_id, "bot")
+    assert all(v == "0" for v in await _pool_lock_timeouts(pg_db))
+
+    conn, tx = await _hold_agent_row(pg_db, tenant_id, "bot")
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await asyncio.wait_for(_log(tenant_id, "bot"), 2)
+        assert exc.value.status_code == 503
+    finally:
+        await _release_hold(pg_db, conn, tx)
+
+    assert all(v == "0" for v in await _pool_lock_timeouts(pg_db))
+    await _log(tenant_id, "bot")
+    assert all(v == "0" for v in await _pool_lock_timeouts(pg_db))
+
+
+async def test_normal_writes_and_short_lock_waits_still_succeed(pg_db, monkeypatch):
+    monkeypatch.setenv("WRITE_LOCK_TIMEOUT", "2s")
+    tenant_id = await _tenant(pg_db)
+    first = await _log(tenant_id, "bot")
+    assert first["sequence_no"] >= 1
+
+    conn, tx = await _hold_agent_row(pg_db, tenant_id, "bot")
+    write = asyncio.create_task(_log(tenant_id, "bot"))
+    try:
+        assert await _still_waiting(write)
+    finally:
+        await _release_hold(pg_db, conn, tx)
+    written = await asyncio.wait_for(write, 5)
+
+    assert written["duplicate"] is False
+    assert await pg_db.fetchval(
+        "SELECT event_count FROM agents WHERE tenant_id = $1 AND agent_id = 'bot'", tenant_id
+    ) == 2
+    assert await pg_db.fetchval(
+        "SELECT COUNT(*) FROM events WHERE tenant_id = $1 AND agent_id = 'bot'", tenant_id
+    ) == 2

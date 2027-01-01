@@ -71,6 +71,7 @@ services:
       METRICS_TOKEN:
       MAX_EVENT_BYTES:
       MAX_REQUEST_BYTES:
+      WRITE_LOCK_TIMEOUT:
       CONTEXT_RECENCY_HALF_LIFE_DAYS:
     depends_on:
       postgres:

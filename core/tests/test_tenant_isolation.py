@@ -25,6 +25,14 @@ def mock_pool(monkeypatch):
     conn.transaction = MagicMock(return_value=AsyncMock())
     conn.transaction.return_value.__aenter__ = AsyncMock(return_value=None)
     conn.transaction.return_value.__aexit__ = AsyncMock(return_value=False)
+
+    async def fetchval(sql, *args):
+        if isinstance(sql, str) and "lock_timeout" in sql:
+            return "0"
+        return conn._fetchval_result
+
+    conn._fetchval_result = None
+    conn.fetchval = AsyncMock(side_effect=fetchval)
     pool.acquire = MagicMock(return_value=AsyncMock())
     pool.acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
     pool.acquire.return_value.__aexit__ = AsyncMock(return_value=False)
@@ -39,7 +47,7 @@ def mock_pool(monkeypatch):
 @pytest.mark.asyncio
 async def test_write_event_rejects_cross_tenant_parent(mock_pool):
     """Tenant B must not be able to link a new event to tenant A's event_id."""
-    mock_pool.conn.fetchval.return_value = TENANT_A  # parent belongs to a different tenant
+    mock_pool.conn._fetchval_result = TENANT_A  # parent belongs to a different tenant
 
     with pytest.raises(HTTPException) as exc_info:
         await write_event(
@@ -56,7 +64,7 @@ async def test_write_event_rejects_cross_tenant_parent(mock_pool):
 
 @pytest.mark.asyncio
 async def test_write_event_rejects_nonexistent_parent(mock_pool):
-    mock_pool.conn.fetchval.return_value = None
+    mock_pool.conn._fetchval_result = None
 
     with pytest.raises(HTTPException) as exc_info:
         await write_event(
@@ -73,7 +81,7 @@ async def test_write_event_rejects_nonexistent_parent(mock_pool):
 
 @pytest.mark.asyncio
 async def test_write_event_allows_same_tenant_parent(mock_pool):
-    mock_pool.conn.fetchval.return_value = TENANT_A
+    mock_pool.conn._fetchval_result = TENANT_A
     mock_pool.conn.fetchrow.return_value = {
         "event_id": "44444444-4444-4444-4444-444444444444",
         "timestamp": datetime.datetime.now(datetime.timezone.utc),

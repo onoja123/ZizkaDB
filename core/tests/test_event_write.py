@@ -1,10 +1,15 @@
 import datetime
 from unittest.mock import AsyncMock, MagicMock
+import asyncpg
 import pytest
 from fastapi import HTTPException
 
 from services.checksum import compute_event_checksum_v2
-from services.event_write import _pgvector_literal, write_event
+from services.event_write import (
+    _effective_write_lock_timeout,
+    _pgvector_literal,
+    write_event,
+)
 
 
 def _attach_conn(pool):
@@ -17,6 +22,14 @@ def _attach_conn(pool):
     conn.transaction = MagicMock(return_value=AsyncMock())
     conn.transaction.return_value.__aenter__ = AsyncMock(return_value=None)
     conn.transaction.return_value.__aexit__ = AsyncMock(return_value=False)
+
+    async def fetchval(sql, *args):
+        if isinstance(sql, str) and "lock_timeout" in sql:
+            return "0"
+        return conn._fetchval_result
+
+    conn._fetchval_result = None
+    conn.fetchval = AsyncMock(side_effect=fetchval)
     pool.acquire = MagicMock(return_value=AsyncMock())
     pool.acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
     pool.acquire.return_value.__aexit__ = AsyncMock(return_value=False)
@@ -350,7 +363,7 @@ async def test_failed_event_insert_propagates_so_the_transaction_rolls_back(mock
 
 @pytest.mark.asyncio
 async def test_unknown_parent_is_rejected_inside_the_transaction(mock_pool):
-    mock_pool.conn.fetchval.return_value = None
+    mock_pool.conn._fetchval_result = None
 
     with pytest.raises(HTTPException) as exc:
         await write_event(
@@ -401,7 +414,7 @@ async def test_write_event_inserts_v2_checksum_of_canonical_values(
         parent_event_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
         metadata='{"trace": "t-1"}',
     )
-    mock_pool.conn.fetchval.return_value = "tenant1"
+    mock_pool.conn._fetchval_result = "tenant1"
 
     result = await write_event(
         tenant_id="tenant1",
@@ -476,7 +489,10 @@ async def test_new_agent_no_agent_route_can_reach_is_rejected_before_any_insert(
 
     assert exc.value.status_code == 400
     assert "letters, numbers, dots, dashes, underscores" in exc.value.detail
-    mock_pool.conn.execute.assert_not_awaited()
+    assert not any(
+        "INSERT INTO agents" in (c.args[0] if c.args else "")
+        for c in mock_pool.conn.fetchrow.await_args_list
+    )
     # Only the UPDATE that found no agent ran; nothing was inserted.
     assert [q.lstrip().split()[0] for q in _agent_sql(mock_pool)] == ["UPDATE"]
 
@@ -501,3 +517,40 @@ async def test_agent_stored_before_the_rule_still_accepts_events(mock_pool):
     await write_event(tenant_id="tenant1", agent="legacy bot", event="message", data={})
 
     assert any("INSERT INTO events" in c.args[0] for c in mock_pool.conn.fetchrow.await_args_list)
+
+
+def test_write_lock_timeout_keeps_a_shorter_session_timeout():
+    assert _effective_write_lock_timeout("0", "5s") == "5s"
+    assert _effective_write_lock_timeout("100ms", "5s") == "100ms"
+    assert _effective_write_lock_timeout("10s", "5s") == "5s"
+    assert _effective_write_lock_timeout("5s", "5s") == "5s"
+
+
+@pytest.mark.asyncio
+async def test_agent_row_lock_timeout_is_503_and_does_not_insert(mock_pool):
+    row = mock_pool.conn.fetchrow.return_value
+
+    async def fetchrow(sql, *args):
+        if sql.lstrip().startswith("UPDATE agents"):
+            raise asyncpg.exceptions.LockNotAvailableError(
+                "canceling statement due to lock timeout"
+            )
+        return row
+
+    mock_pool.conn.fetchrow.side_effect = fetchrow
+
+    with pytest.raises(HTTPException) as exc:
+        await write_event(
+            tenant_id="tenant1",
+            agent="agent1",
+            event="message",
+            data={},
+        )
+
+    assert exc.value.status_code == 503
+    assert exc.value.headers["Retry-After"]
+    assert not any(
+        "INSERT INTO agents" in c.args[0] for c in mock_pool.conn.fetchrow.await_args_list
+    )
+    exit_args = mock_pool.conn.transaction.return_value.__aexit__.await_args.args
+    assert exit_args[0] is HTTPException

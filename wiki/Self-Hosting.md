@@ -228,6 +228,7 @@ Set `METRICS_TOKEN` and scrape `GET /metrics` (Prometheus text format) with `Aut
 ## Limits
 
 - `MAX_EVENT_BYTES` (default 262144 = 256 KB): one event's `data` + `metadata` as JSON. Larger events get a 413; store big blobs elsewhere and log a reference.
+- `WRITE_LOCK_TIMEOUT` (default `5s`): how long `POST /v1/events` waits for the agent row. If a delete holds that row, the write returns **503** with `Retry-After` instead of holding a pool connection until the delete finishes.
 - `MAX_REQUEST_BYTES` (default 10 MB): any request body. Larger requests get a 413 before they are read.
 - Batches: `POST /v1/events/batch` takes up to 500 events per request (within `MAX_REQUEST_BYTES`).
 - Retries: send the same `idempotency_key` (body field or `Idempotency-Key` header) and the event is stored once; the retry gets the first event back with `"duplicate": true`.

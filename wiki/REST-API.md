@@ -146,6 +146,7 @@ GET /health
 | 404 | Agent or event not found |
 | 422 | Validation error (e.g. invalid demo request source) |
 | 429 | Rate limit exceeded |
+| 503 | Write could not take the agent row before `WRITE_LOCK_TIMEOUT` (default 5s). Retry; the response includes `Retry-After`. |
 
 ## Demo requests (public, no auth)
 

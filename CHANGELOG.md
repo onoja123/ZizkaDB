@@ -15,6 +15,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
   At a million events, queries take 3 to 150 ms instead of 3 to 12 s.
 - **Start-up no longer hangs when several workers start together.** If an index had to be built (a new database, or an upgrade that adds one), the worker building it and the workers waiting for it waited for each other forever (#520).
+- **Event writes no longer wait forever on a locked agent row.** If a delete (or another writer) holds the agent, the write waited with no timeout and kept a pool connection until that finished. The write now waits at most `WRITE_LOCK_TIMEOUT` (default 5s) for the agent row, then returns **503** with `Retry-After`. The transaction rolls back, so no event is stored and the agent counter is unchanged. Retry the write. (#331)
 
 ### Changed
 

@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import re
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -20,7 +21,12 @@ from services.agent_limits import assert_agent_slot
 from services.audit_chain import compute_chain_hash, latest_link, record_head_break
 from services.checksum import compute_row_checksum_v2
 from services.entitlements import embeddings_enabled
-from services.exceptions import bad_request, not_found, payload_too_large
+from services.exceptions import (
+    bad_request,
+    not_found,
+    payload_too_large,
+    service_unavailable,
+)
 from services.redaction import redact
 
 logger = logging.getLogger(__name__)
@@ -33,6 +39,22 @@ IDEMPOTENCY_KEY_MAX_LENGTH = 255
 # Upper bound for one event's data + metadata as stored JSON. One runaway agent
 # loop must not be able to fill the disk with a few huge rows.
 MAX_EVENT_BYTES = int(os.getenv("MAX_EVENT_BYTES", str(256 * 1024)))
+# How long a write waits for the agent row. A delete can hold that row for a
+# long time; without a timeout the write keeps a pool connection until then.
+WRITE_LOCK_TIMEOUT = "5s"
+
+_LOCK_TIMEOUT_UNITS_MS = {
+    "us": 0.001,
+    "ms": 1.0,
+    "s": 1000.0,
+    "min": 60_000.0,
+    "h": 3_600_000.0,
+    "d": 86_400_000.0,
+}
+_LOCK_TIMEOUT_RE = re.compile(
+    r"^(\d+(?:\.\d+)?)\s*(us|ms|s|min|h|d)?$",
+    re.IGNORECASE,
+)
 
 
 # Levels of dicts and lists inside an event's data or metadata.
@@ -78,6 +100,47 @@ def check_storable(value: Any, where: str, depth: int = 0) -> None:
 
 # Backwards-compatible alias for the former private name.
 _check_value = check_storable
+
+
+def _configured_write_lock_timeout() -> str:
+    raw = (os.getenv("WRITE_LOCK_TIMEOUT") or WRITE_LOCK_TIMEOUT).strip()
+    return raw or WRITE_LOCK_TIMEOUT
+
+
+def _lock_timeout_ms(value: str) -> float | None:
+    """Milliseconds for a Postgres lock_timeout. 0 means no timeout.
+
+    A bare number is milliseconds, matching Postgres. None if unparseable.
+    """
+    text = (value or "").strip()
+    if not text or text == "0":
+        return 0.0
+    match = _LOCK_TIMEOUT_RE.match(text)
+    if not match:
+        return None
+    unit = (match.group(2) or "ms").lower()
+    return float(match.group(1)) * _LOCK_TIMEOUT_UNITS_MS[unit]
+
+
+def _effective_write_lock_timeout(current: str, configured: str) -> str:
+    """Use the configured wait, unless the session already has a shorter one."""
+    configured_ms = _lock_timeout_ms(configured)
+    if configured_ms is None:
+        configured = WRITE_LOCK_TIMEOUT
+        configured_ms = _lock_timeout_ms(configured)
+    current_ms = _lock_timeout_ms(current)
+    if current_ms and (not configured_ms or current_ms < configured_ms):
+        return current
+    return configured
+
+
+def _retry_after_seconds(timeout: str) -> str:
+    ms = _lock_timeout_ms(timeout) or 1000.0
+    return str(max(1, int((ms + 999) // 1000)))
+
+
+async def _set_local_lock_timeout(conn, value: str) -> None:
+    await conn.execute("SELECT set_config('lock_timeout', $1, true)", value)
 
 
 def validate_event_payload(
@@ -293,41 +356,61 @@ async def _insert_event(
             # Both statements return the head this agent recorded so far
             # (neither changes it), checked against the chain below.
             # An existing agent: a plain UPDATE, not an upsert. If an agent
-            # delete holds the row, this waits for it, then matches nothing,
-            # and the agent is created below like any new one.
-            stored_head = await conn.fetchrow(
-                """
-                UPDATE agents SET last_seen = NOW(), event_count = event_count + 1
-                WHERE tenant_id = $1 AND agent_id = $2
-                RETURNING chain_head_seq, chain_head_hash
-                """,
-                tenant_id,
-                agent,
+            # delete holds the row, this waits up to WRITE_LOCK_TIMEOUT. If the
+            # delete finishes first the UPDATE matches nothing and the agent is
+            # created below like any new one. If the wait times out the write
+            # returns 503 and does not create an agent.
+            previous_timeout = await conn.fetchval(
+                "SELECT current_setting('lock_timeout')"
             )
-            if stored_head is None:
-                # A new agent name creates an agent: check the plan has room for
-                # it. Inside the transaction so a failed event insert leaves no
-                # agent row. A new agent must be reachable through
-                # /v1/agents/{id}; agents stored before this rule existed keep
-                # accepting events.
-                if not is_valid_agent_id(agent):
-                    raise bad_request(f"agent must be {AGENT_ID_RULE}")
-                await assert_agent_slot(conn, tenant_id=tenant_id, agent_id=agent)
-                try:
-                    stored_head = await conn.fetchrow(
-                        """
-                        INSERT INTO agents (agent_id, tenant_id, event_count)
-                        VALUES ($1, $2, 1)
-                        ON CONFLICT (agent_id, tenant_id)
-                        DO UPDATE SET last_seen = NOW(), event_count = agents.event_count + 1
-                        RETURNING chain_head_seq, chain_head_hash
-                        """,
-                        agent,
-                        tenant_id,
-                    )
-                except asyncpg.ForeignKeyViolationError:
-                    # The account was deleted while this write waited.
-                    raise not_found("Account not found") from None
+            if not isinstance(previous_timeout, str):
+                previous_timeout = "0"
+            applied_timeout = _effective_write_lock_timeout(
+                previous_timeout, _configured_write_lock_timeout()
+            )
+            await _set_local_lock_timeout(conn, applied_timeout)
+            try:
+                stored_head = await conn.fetchrow(
+                    """
+                    UPDATE agents SET last_seen = NOW(), event_count = event_count + 1
+                    WHERE tenant_id = $1 AND agent_id = $2
+                    RETURNING chain_head_seq, chain_head_hash
+                    """,
+                    tenant_id,
+                    agent,
+                )
+                if stored_head is None:
+                    # A new agent name creates an agent: check the plan has room for
+                    # it. Inside the transaction so a failed event insert leaves no
+                    # agent row. A new agent must be reachable through
+                    # /v1/agents/{id}; agents stored before this rule existed keep
+                    # accepting events.
+                    if not is_valid_agent_id(agent):
+                        raise bad_request(f"agent must be {AGENT_ID_RULE}")
+                    await assert_agent_slot(conn, tenant_id=tenant_id, agent_id=agent)
+                    try:
+                        stored_head = await conn.fetchrow(
+                            """
+                            INSERT INTO agents (agent_id, tenant_id, event_count)
+                            VALUES ($1, $2, 1)
+                            ON CONFLICT (agent_id, tenant_id)
+                            DO UPDATE SET last_seen = NOW(), event_count = agents.event_count + 1
+                            RETURNING chain_head_seq, chain_head_hash
+                            """,
+                            agent,
+                            tenant_id,
+                        )
+                    except asyncpg.ForeignKeyViolationError:
+                        # The account was deleted while this write waited.
+                        raise not_found("Account not found") from None
+            except asyncpg.exceptions.LockNotAvailableError:
+                # Do not treat a timeout as a missing agent: that would insert
+                # a new row, or wait again on the same lock.
+                raise service_unavailable(
+                    "The agent is busy; retry the write.",
+                    headers={"Retry-After": _retry_after_seconds(applied_timeout)},
+                ) from None
+            await _set_local_lock_timeout(conn, previous_timeout)
 
             # The v2 checksum covers timestamp and sequence_no, so take both
             # from Postgres up front, along with the JSONB / UUID values in the
